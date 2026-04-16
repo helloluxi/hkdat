@@ -1,0 +1,16 @@
+{
+  "name": "hkdat",
+  "version": "1.0.0",
+  "description": "Hollow Knight .dat save file editor with web UI",
+  "main": "cli.js",
+  "bin": {
+    "hkdat": "./cli.js"
+  },
+  "private": true,
+  "scripts": {
+    "test": "node src/crypto.js"
+  },
+  "dependencies": {
+    "aes-js": "^3.1.2"
+  }
+}
