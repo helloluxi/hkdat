@@ -3,32 +3,30 @@
 
 const fs = require('fs');
 const path = require('path');
-const { maybeInit, getActive, setActive, getProfile, setProfilePath, setSlot, requireContext, slotPath } = require('./src/config');
+const { GAMES, maybeInit, getActive, setActive, getProfile, setProfilePath, setSlot, requireContext, slotPath } = require('./src/config');
 const { encrypt, decrypt } = require('./src/crypto');
 
 const USAGE = `
 hkdat — Hollow Knight .dat save editor
 
 Usage:
-  hkdat state                      show active game, slot, and save folder
-  hkdat use <hk1|hkss>             switch active game
-  hkdat slot [n]                   set default slot for active game (1–4); no arg → print current
-  hkdat path-hk1 <folder>          set HK1 save folder manually
-  hkdat path-hkss <folder>         set HKSS save folder manually
-  hkdat list                       list slots + backups for both games
-  hkdat open                       open current slot in browser with Monaco editor
-  hkdat get <field>                print a field value (dot-notation or bare leaf name)
-  hkdat set <field> <value>        patch a field + backup + re-encrypt in-place
-  hkdat restore [backup]           restore a backup → re-encrypt → overwrite current slot
+  hkdat use <hk|ss>                switch active game
+  hkdat slot [n]                   set default slot (1–4); no arg → print current
+  hkdat path-hk <folder>           set HK save folder manually
+  hkdat path-ss <folder>           set Silksong save folder manually
+  hkdat list                       list all slots + backups (★ = current)
+  hkdat ui                         open current slot in Monaco editor
+  hkdat get <field>                print a field value
+  hkdat set <f=v> [f2=v2 ...]      patch field(s) + backup + re-encrypt
+  hkdat restore [n]                restore backup (no arg → picker, n → nth backup)
   hkdat help                       show this help
 
 Examples:
-  hkdat use hkss
+  hkdat use ss
   hkdat slot 2
   hkdat get geo
-  hkdat set geo 9999
-  hkdat use hk1
-  hkdat state
+  hkdat set geo=9999
+  hkdat set geo=9999 maxHealth=9
 `.trim();
 
 const [,, cmd, ...args] = process.argv;
@@ -42,48 +40,34 @@ if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
   try {
     maybeInit();
 
-    if (cmd === 'state') {
-      const game = getActive();
-      const profile = getProfile(game);
-      process.stderr.write(`game:   ${game}\nslot:   ${profile.slot}\nfolder: ${profile.saveFolder || '(not set)'}\n`);
-      return;
-    }
-
     if (cmd === 'use') {
-      const game = args[0];
-      if (game !== 'hk1' && game !== 'hkss') printErr('Usage: hkdat use <hk1|hkss>');
-      setActive(game);
-      console.error(`Active game → ${game}`);
+      if (!GAMES[args[0]]) printErr('Usage: hkdat use <hk|ss>');
+      setActive(args[0]);
+      console.error(`Active game → ${GAMES[args[0]].name}`);
       return;
     }
 
-    if (cmd === 'path-hk1' || cmd === 'path-hkss') {
-      const game = cmd === 'path-hk1' ? 'hk1' : 'hkss';
+    if (cmd === 'path-hk' || cmd === 'path-ss') {
+      const game = cmd.slice(5);
       if (!args[0]) printErr(`Usage: hkdat ${cmd} <folder>`);
       const abs = setProfilePath(game, args[0]);
-      console.error(`Save folder (${game}) set to ${abs}`);
+      console.error(`Save folder (${GAMES[game].name}) → ${abs}`);
       return;
     }
 
     if (cmd === 'slot') {
       const game = getActive();
       const profile = getProfile(game);
-      if (!args[0]) {
-        console.error(`Slot (${game}): ${profile.slot}`);
-        return;
-      }
+      if (!args[0]) { console.error(`Slot (${game}): ${profile.slot}`); return; }
       const n = parseSlot(args[0]);
       setSlot(n);
       console.error(`${game} slot → ${n}`);
       return;
     }
 
-    if (cmd === 'list') {
-      listBoth();
-      return;
-    }
+    if (cmd === 'list') { listBoth(); return; }
 
-    if (cmd === 'open') {
+    if (cmd === 'ui') {
       const { game, saveFolder, slot } = requireContext();
       const { startServer } = require('./src/server');
       startServer(slot, saveFolder, game);
@@ -94,28 +78,30 @@ if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
       const field = args[0];
       if (!field) printErr('Usage: hkdat get <field>');
       const { saveFolder, slot } = requireContext();
-      const json = decrypt(fs.readFileSync(slotPath(saveFolder, slot)));
-      const data = JSON.parse(json);
-      const resolvedPath = resolvePath(data, field);
-      const val = dotGet(data, resolvedPath);
-      if (resolvedPath !== field) console.error(`Resolved to ${resolvedPath}`);
+      const data = JSON.parse(decrypt(fs.readFileSync(slotPath(saveFolder, slot))));
+      const resolved = resolvePath(data, field);
+      const val = dotGet(data, resolved);
+      if (resolved !== field) console.error(`Resolved to ${resolved}`);
       console.log(typeof val === 'object' ? JSON.stringify(val, null, 2) : val);
       return;
     }
 
     if (cmd === 'set') {
-      const field = args[0];
-      const rawVal = args[1];
-      if (!field || rawVal === undefined) printErr('Usage: hkdat set <field> <value>');
+      if (args.length === 0) printErr('Usage: hkdat set <field>=<value> [...]');
       const { game, saveFolder, slot } = requireContext();
       const datFile = slotPath(saveFolder, slot);
-      const json = decrypt(fs.readFileSync(datFile));
-      const data = JSON.parse(json);
-      const resolvedPath = resolvePath(data, field);
-      const coerced = coerceValue(rawVal);
-      dotSet(data, resolvedPath, coerced);
+      const data = JSON.parse(decrypt(fs.readFileSync(datFile)));
+      const pairs = [];
+      for (const arg of args) {
+        const eq = arg.indexOf('=');
+        if (eq < 1) printErr(`Invalid: '${arg}' — use field=value`);
+        const resolved = resolvePath(data, arg.slice(0, eq));
+        const coerced = coerceValue(arg.slice(eq + 1));
+        dotSet(data, resolved, coerced);
+        pairs.push(`${resolved} = ${JSON.stringify(coerced)}`);
+      }
       writeWithBackup(datFile, saveFolder, slot, JSON.stringify(data));
-      console.error(`${game}:${slot} ${resolvedPath} = ${JSON.stringify(coerced)}`);
+      console.error(`${game}:${slot} ${pairs.join(', ')}`);
       return;
     }
 
@@ -126,22 +112,23 @@ if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
 
       if (!backupFile) {
         backupFile = pickBackup(saveFolder, slot);
-        if (!backupFile) printErr(`No .dat.bak files found for slot ${slot} in ${saveFolder}`);
+        if (!backupFile) printErr(`No backups for slot ${slot}`);
+      } else {
+        const idx = parseInt(backupFile, 10);
+        if (!isNaN(idx) && String(idx) === backupFile) {
+          const files = listBackups(saveFolder, slot);
+          if (files.length === 0) printErr(`No backups for slot ${slot}`);
+          if (idx < 1 || idx > files.length) printErr(`Invalid index ${idx} (1–${files.length})`);
+          backupFile = files[idx - 1];
+        }
       }
 
-      const backupPath = path.isAbsolute(backupFile)
-        ? backupFile
-        : path.join(saveFolder, backupFile);
-
-      if (!fs.existsSync(backupPath)) printErr(`Backup file not found: ${backupPath}`);
+      const backupPath = path.isAbsolute(backupFile) ? backupFile : path.join(saveFolder, backupFile);
+      if (!fs.existsSync(backupPath)) printErr(`Not found: ${backupPath}`);
 
       let json;
-      try {
-        json = decrypt(fs.readFileSync(backupPath));
-        JSON.parse(json);
-      } catch (err) {
-        printErr(`Backup failed to decrypt/parse: ${err.message}`);
-      }
+      try { json = decrypt(fs.readFileSync(backupPath)); JSON.parse(json); }
+      catch (err) { printErr(`Backup corrupt: ${err.message}`); }
 
       writeWithBackup(datFile, saveFolder, slot, json);
       console.error(`${game}:${slot} restored from ${path.basename(backupPath)}`);
@@ -151,7 +138,6 @@ if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.error(`Unknown command '${cmd}'\n`);
     console.error(USAGE);
     process.exit(1);
-
   } catch (err) {
     printErr(err.message);
   }
@@ -173,36 +159,29 @@ function resolvePath(obj, field) {
   const matches = leafSearch(obj, field.split('.').pop(), '');
   if (matches.length === 0) printErr(`Field not found: ${field}`);
   if (matches.length > 1) {
-    printErr(`Ambiguous field '${field}' — matched ${matches.length} paths:\n` +
-      matches.map(p => `  ${p}`).join('\n') +
-      '\nUse the full dot-path to disambiguate.');
+    printErr(`Ambiguous '${field}' — matched:\n` + matches.map(p => `  ${p}`).join('\n') + '\nUse full dot-path.');
   }
   return matches[0];
 }
 
-function leafSearch(obj, leafName, prefix) {
+function leafSearch(obj, leaf, prefix) {
   const results = [];
   for (const key of Object.keys(obj)) {
-    const fullPath = prefix ? `${prefix}.${key}` : key;
-    if (key === leafName) results.push(fullPath);
+    const full = prefix ? `${prefix}.${key}` : key;
+    if (key === leaf) results.push(full);
     if (obj[key] !== null && typeof obj[key] === 'object' && !Array.isArray(obj[key])) {
-      results.push(...leafSearch(obj[key], leafName, fullPath));
+      results.push(...leafSearch(obj[key], leaf, full));
     }
   }
   return results;
 }
 
-function dotGet(obj, dotPath) {
-  return dotPath.split('.').reduce((cur, key) => cur != null ? cur[key] : undefined, obj);
-}
+function dotGet(obj, p) { return p.split('.').reduce((c, k) => c != null ? c[k] : undefined, obj); }
 
-function dotSet(obj, dotPath, value) {
-  const keys = dotPath.split('.');
+function dotSet(obj, p, value) {
+  const keys = p.split('.');
   const last = keys.pop();
-  const target = keys.reduce((cur, key) => {
-    if (cur[key] == null || typeof cur[key] !== 'object') cur[key] = {};
-    return cur[key];
-  }, obj);
+  const target = keys.reduce((c, k) => { if (c[k] == null || typeof c[k] !== 'object') c[k] = {}; return c[k]; }, obj);
   target[last] = value;
 }
 
@@ -221,14 +200,11 @@ function listBoth() {
   const sep = '-'.repeat(header.length);
   const active = getActive();
 
-  for (const game of ['hk1', 'hkss']) {
-    const profile = getProfile(game);
-    const marker = game === active ? '▶ ' : '  ';
-    console.log(`\n${marker}[${game}]${profile.saveFolder ? '  ' + profile.saveFolder : '  (no folder set)'}`);
-    if (!profile.saveFolder || !fs.existsSync(profile.saveFolder)) {
-      console.log(`  (folder not found)`);
-      continue;
-    }
+  for (const id of ['hk', 'ss']) {
+    const profile = getProfile(id);
+    const marker = id === active ? '▶ ' : '  ';
+    console.log(`\n${marker}${GAMES[id].name}${profile.saveFolder ? '  ' + profile.saveFolder : '  (no folder)'}`);
+    if (!profile.saveFolder || !fs.existsSync(profile.saveFolder)) { console.log('  (not found)'); continue; }
     console.log(header);
     console.log(sep);
     for (let n = 1; n <= 4; n++) {
@@ -237,46 +213,41 @@ function listBoth() {
       const stat = exists ? fs.statSync(datFile) : null;
       const size = stat ? formatBytes(stat.size) : '—';
       const mtime = stat ? stat.mtime.toLocaleString() : '—';
-      const slotMarker = n === profile.slot ? '* ' : '  ';
-      console.log(`${(slotMarker + n).padEnd(SLOT_W)}${`user${n}.dat${exists ? '' : ' (missing)'}`.padEnd(NAME_W)}${size.padStart(SIZE_W)}  ${mtime}`);
+      const sm = n === profile.slot ? '* ' : '  ';
+      console.log(`${(sm + n).padEnd(SLOT_W)}${`user${n}.dat${exists ? '' : ' (missing)'}`.padEnd(NAME_W)}${size.padStart(SIZE_W)}  ${mtime}`);
       if (exists) {
-        fs.readdirSync(profile.saveFolder)
-          .filter(f => f.startsWith(`user${n}.`) && f.endsWith('.dat.bak'))
-          .sort().reverse()
-          .forEach(bak => {
-            const bs = fs.statSync(path.join(profile.saveFolder, bak));
-            const name = bak.length > NAME_W - 1 ? '\u2026' + bak.slice(-(NAME_W - 2)) : bak;
-            console.log(`${''.padEnd(SLOT_W)}${name.padEnd(NAME_W)}${formatBytes(bs.size).padStart(SIZE_W)}  ${bs.mtime.toLocaleString()}`);
-          });
+        listBackups(profile.saveFolder, n).forEach(bak => {
+          const bs = fs.statSync(path.join(profile.saveFolder, bak));
+          const name = bak.length > NAME_W - 1 ? '…' + bak.slice(-(NAME_W - 2)) : bak;
+          console.log(`${''.padEnd(SLOT_W)}${name.padEnd(NAME_W)}${formatBytes(bs.size).padStart(SIZE_W)}  ${bs.mtime.toLocaleString()}`);
+        });
       }
     }
   }
 }
 
-function formatBytes(bytes) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+function formatBytes(b) {
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function parseSlot(val) {
-  const n = parseInt(val, 10);
-  if (!val || isNaN(n) || n < 1 || n > 4) printErr(`Slot must be 1–4 (got: ${val})`);
+function parseSlot(v) {
+  const n = parseInt(v, 10);
+  if (!v || isNaN(n) || n < 1 || n > 4) printErr(`Slot must be 1–4 (got: ${v})`);
   return n;
 }
 
+function listBackups(saveFolder, slot) {
+  return fs.readdirSync(saveFolder).filter(f => f.startsWith(`user${slot}.`) && f.endsWith('.dat.bak')).sort().reverse();
+}
+
 function pickBackup(saveFolder, slot) {
-  const files = fs.readdirSync(saveFolder)
-    .filter(f => f.startsWith(`user${slot}.`) && f.endsWith('.dat.bak'))
-    .sort().reverse();
-
+  const files = listBackups(saveFolder, slot);
   if (files.length === 0) return null;
-
-  console.error(`
-Available backups for slot ${slot}:`);
+  console.error(`\nBackups for slot ${slot}:`);
   files.forEach((f, i) => console.error(`  [${i + 1}] ${f}`));
   process.stderr.write(`\nChoose [1–${files.length}]: `);
-
   const buf = Buffer.alloc(16);
   let len;
   try { len = fs.readSync(fs.openSync('/dev/tty', 'r'), buf, 0, buf.length, null); }
@@ -286,7 +257,4 @@ Available backups for slot ${slot}:`);
   return files[choice - 1];
 }
 
-function printErr(msg) {
-  console.error(`Error: ${msg}`);
-  process.exit(1);
-}
+function printErr(msg) { console.error(`Error: ${msg}`); process.exit(1); }
